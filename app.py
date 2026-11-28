@@ -4,13 +4,16 @@ import streamlit as st
 
 from config import INDEX_DIR, TOP_K
 from retrieval.indexing import ResearchVectorStore
+
 from agents.ollama_client import OllamaClient
 from agents.evidence_analysis import EvidenceAnalysisAgent
+from agents.evidence_critic import EvidenceCriticAgent
+from agents.research_synthesis import ResearchSynthesisAgent
 
 
-# ==========================================
+# ============================================================
 # 1. APPLICATION CONFIGURATION
-# ==========================================
+# ============================================================
 
 st.set_page_config(
     page_title="Multi-Agent Scientific Research Assistant",
@@ -21,15 +24,15 @@ st.set_page_config(
 st.title("🔬 Multi-Agent Scientific Research Assistant")
 
 st.write(
-    "An evidence-based research assistant that retrieves scientific "
-    "literature, extracts traceable evidence and generates "
-    "research-grounded syntheses."
+    "An evidence-governed research assistant that retrieves "
+    "scientific literature, extracts traceable evidence, evaluates "
+    "claim-level support and generates research-grounded syntheses."
 )
 
 
-# ==========================================
+# ============================================================
 # 2. INITIALISE COMPONENTS
-# ==========================================
+# ============================================================
 
 @st.cache_resource
 def load_components():
@@ -38,26 +41,43 @@ def load_components():
     vector_store.load_index()
 
     llm = OllamaClient(model="qwen2.5:3b")
-    evidence_agent = EvidenceAnalysisAgent(llm)
 
-    return vector_store, llm, evidence_agent
+    evidence_agent = EvidenceAnalysisAgent(llm)
+    critic_agent = EvidenceCriticAgent(llm)
+    synthesis_agent = ResearchSynthesisAgent(llm)
+
+    return (
+        vector_store,
+        llm,
+        evidence_agent,
+        critic_agent,
+        synthesis_agent
+    )
 
 
 try:
-    vector_store, llm, evidence_agent = load_components()
+
+    (
+        vector_store,
+        llm,
+        evidence_agent,
+        critic_agent,
+        synthesis_agent
+    ) = load_components()
 
     st.success(
         f"Research library loaded: {len(vector_store.chunks)} passages"
     )
 
 except Exception as error:
+
     st.error(f"Initialisation failed: {error}")
     st.stop()
 
 
-# ==========================================
+# ============================================================
 # 3. RESEARCH QUESTION
-# ==========================================
+# ============================================================
 
 st.subheader("Ask a research question")
 
@@ -79,211 +99,372 @@ top_k = st.slider(
 )
 
 
-# ==========================================
+# ============================================================
 # 4. HELPER FUNCTIONS
-# ==========================================
+# ============================================================
+
 
 def prepare_verified_evidence(evidence_records):
     """
-    Retain only findings and limitations whose supporting quotations
-    have been matched against their original retrieved passages.
+    Prepare evidence for synthesis.
 
-    Primary and secondary evidence are kept separate.
+    A claim is admitted only when:
+    1. Its supporting quotation is verified.
+    2. The Evidence Critic classifies it as supported.
+    3. Its synthesis eligibility is provisional.
+
+    All six evidence categories are preserved.
+    Primary, secondary and mixed evidence remain separate.
     """
+
+    claim_fields = [
+        "methods",
+        "models_and_architectures",
+        "physiological_signals",
+        "behavioural_signals",
+        "findings",
+        "limitations"
+    ]
 
     synthesis_records = []
 
     for record in evidence_records:
 
-        verified_findings = [
-            item
-            for item in record.get("findings", [])
-            if item.get("quotation_verified") is True
-        ]
+        verified_claims = {}
 
-        verified_limitations = [
-            item
-            for item in record.get("limitations", [])
-            if item.get("quotation_verified") is True
-        ]
+        for field in claim_fields:
 
-        # Exclude records without verified claims.
-        if not verified_findings and not verified_limitations:
+            verified_claims[field] = [
+                item
+                for item in record.get(field, [])
+                if (
+                    isinstance(item, dict)
+                    and item.get("quotation_verified") is True
+                    and item.get("claim_support_status") == "supported"
+                    and item.get("synthesis_eligibility") == "provisional"
+                )
+            ]
+
+        # Exclude records with no eligible claims in any category.
+        if not any(verified_claims.values()):
             continue
 
-        synthesis_records.append({
+        # Preserve source provenance and all six approved categories.
+        synthesis_record = {
             "evidence_id": record["evidence_id"],
+            "chunk_id": record.get("chunk_id"),
             "source": record["source"],
             "page": record["page"],
             "citation_type": record.get(
                 "citation_type",
                 "unclassified"
-            ),
-            "findings": verified_findings,
-            "limitations": verified_limitations
-        })
+            )
+        }
+
+        synthesis_record.update(verified_claims)
+
+        synthesis_records.append(synthesis_record)
 
     primary_evidence = [
-        item
-        for item in synthesis_records
-        if item["citation_type"] == "primary_evidence"
+        record for record in synthesis_records
+        if record["citation_type"] == "primary_evidence"
     ]
 
     secondary_evidence = [
-        item
-        for item in synthesis_records
-        if item["citation_type"] == "secondary_citation"
+        record for record in synthesis_records
+        if record["citation_type"] == "secondary_citation"
     ]
 
-    return primary_evidence, secondary_evidence, synthesis_records
+    mixed_evidence = [
+        record for record in synthesis_records
+        if record["citation_type"] == "mixed"
+    ]
+
+    return (
+        primary_evidence,
+        secondary_evidence,
+        mixed_evidence,
+        synthesis_records
+    )
 
 
-def build_synthesis_prompt(
+
+
+def count_approved_claims(records):
+    """
+    Count approved claims across all six evidence categories.
+    """
+
+    claim_fields = [
+        "methods",
+        "models_and_architectures",
+        "physiological_signals",
+        "behavioural_signals",
+        "findings",
+        "limitations"
+    ]
+
+    return sum(
+        len(record.get(field, []))
+        for record in records
+        for field in claim_fields
+    )
+
+
+
+def count_claim_status(evidence_records, status):
+    """
+    Count extracted claims assigned a particular critic status.
+    """
+
+    total = 0
+
+    for record in evidence_records:
+
+        for field in ["findings", "limitations"]:
+
+            for item in record.get(field, []):
+
+                if item.get("claim_support_status") == status:
+                    total += 1
+
+    return total
+
+
+def build_evidence_report(
     research_question,
+    answer,
+    evidence,
+    evidence_records,
     primary_evidence,
-    secondary_evidence
+    secondary_evidence,
+    mixed_evidence,
+    synthesis_records
 ):
     """
-    Construct a synthesis prompt using only verified evidence.
+    Generate a downloadable Markdown research report.
     """
 
-    structured_context = {
-        "primary_evidence": primary_evidence,
-        "secondary_evidence": secondary_evidence
-    }
+    approved_claims = count_approved_claims(synthesis_records)
 
-    return f"""
-You are a scientific literature synthesis assistant.
+    return f"""# Multi-Agent Scientific Research Report
 
-Your task is to produce a concise, academically rigorous synthesis
-using only the verified evidence supplied below.
+## Research Question
 
-RESEARCH QUESTION:
 {research_question}
 
-VERIFIED STRUCTURED EVIDENCE:
-{json.dumps(structured_context, ensure_ascii=False, indent=2)}
+## Research Synthesis
 
-REQUIRED SYNTHESIS STRUCTURE:
+{answer}
 
-1. Research methods and computational models
-2. Physiological and behavioural signals
-3. Main findings
-4. Comparison of approaches
-5. Reported limitations and research gaps
+---
 
-STRICT EVIDENCE RULES:
+## Evidence Verification Summary
 
-1. Use only the supplied verified evidence.
+| Measurement | Count |
+|---|---:|
+| Retrieved passages | {len(evidence)} |
+| Approved primary records | {len(primary_evidence)} |
+| Approved secondary records | {len(secondary_evidence)} |
+| Approved mixed records | {len(mixed_evidence)} |
+| Total approved records | {len(synthesis_records)} |
+| Total approved claims | {approved_claims} |
+| Supported claims | {count_claim_status(evidence_records, "supported")} |
+| Partially supported claims | {count_claim_status(evidence_records, "partially_supported")} |
+| Unsupported claims | {count_claim_status(evidence_records, "unsupported")} |
+| Uncertain claims | {count_claim_status(evidence_records, "uncertain")} |
 
-2. Every substantive research claim must include its evidence ID,
-   exact source filename and PDF page number.
+## Approved Primary Evidence
 
-3. Cite evidence using this format:
-   [E001, filename.pdf, p. 5]
+{json.dumps(primary_evidence, ensure_ascii=False, indent=2)}
 
-4. Treat primary evidence as information reported by the original
-   research paper.
+## Approved Secondary Evidence
 
-5. Treat secondary evidence only as information that the source
-   paper discusses about other research. Do not present it as an
-   independently examined original study.
+{json.dumps(secondary_evidence, ensure_ascii=False, indent=2)}
 
-6. Do not invent authors, publication years, research methods,
-   models, architectures, signals, datasets, metrics or findings.
+## Approved Mixed Evidence
 
-7. Do not infer physiological or behavioural signals from the
-   mere mention of a multimodal dataset.
+{json.dumps(mixed_evidence, ensure_ascii=False, indent=2)}
 
-8. Do not turn associations into causal relationships.
+## Complete Evidence Ledger
 
-9. If the supplied evidence does not identify a method, model,
-   signal or finding, explicitly state that the retrieved evidence
-   does not provide sufficient information.
+{json.dumps(evidence_records, ensure_ascii=False, indent=2)}
 
-10. Do not use unverified information.
+---
 
-11. Do not claim that two studies use comparable approaches unless
-    the supplied evidence explicitly supports that comparison.
+## Retrieved Research Passages
 
-12. Distinguish established findings from contextual observations.
+{json.dumps(evidence, ensure_ascii=False, indent=2)}
 
-13. Use concise academic prose.
+---
 
-14. Complete all sections. Do not leave sentences unfinished.
+## Methodological Note
 
-IMPORTANT:
-The absence of evidence in the supplied passages must not be
-interpreted as proof that a method, model or signal was not used
-in the original study.
+The synthesis uses claims that passed deterministic quotation
+verification and received a supported assessment from the
+Evidence Critic Agent.
+
+Critic assessments are model-generated judgements and should
+not be interpreted as independent human verification.
+
+Primary, secondary and mixed evidence are distinguished
+according to the evidence classification produced during
+evidence analysis.
+
+The absence of information in retrieved passages does not
+establish that the information is absent from the original
+research publications.
 """
 
 
-# ==========================================
+# ============================================================
 # 5. RESEARCH WORKFLOW
-# ==========================================
+# ============================================================
 
-if st.button("Generate Research Synthesis", type="primary"):
+if st.button(
+    "Generate Research Synthesis",
+    type="primary"
+):
 
     if not question.strip():
+
         st.warning("Please enter a research question.")
         st.stop()
 
-    # --------------------------------------
+    # --------------------------------------------------------
     # STAGE 1: LITERATURE RETRIEVAL
-    # --------------------------------------
+    # --------------------------------------------------------
 
-    with st.spinner("Retrieving relevant research passages..."):
+    st.divider()
+    st.subheader("Stage 1: Literature Retrieval")
+
+    with st.spinner(
+        "Retrieving relevant scientific research passages..."
+    ):
 
         try:
+
             evidence = vector_store.search(
                 question,
                 top_k=top_k
             )
 
         except Exception as error:
+
             st.error(f"Retrieval failed: {error}")
             st.stop()
 
     if not evidence:
-        st.warning("No relevant evidence was retrieved.")
+
+        st.warning(
+            "No relevant evidence was retrieved from the research library."
+        )
         st.stop()
 
     st.success(
         f"Retrieved {len(evidence)} relevant research passages."
     )
 
-    # --------------------------------------
+    # --------------------------------------------------------
     # STAGE 2: EVIDENCE ANALYSIS
-    # --------------------------------------
+    # --------------------------------------------------------
 
-    with st.spinner("Extracting structured scientific evidence..."):
+    st.divider()
+    st.subheader("Stage 2: Structured Evidence Extraction")
+
+    with st.spinner(
+        "Evidence Analysis Agent is extracting scientific evidence..."
+    ):
 
         try:
-            evidence_records = evidence_agent.analyse(evidence)
+
+            evidence_records = evidence_agent.analyse(
+                evidence
+            )
 
         except Exception as error:
-            st.error(f"Evidence analysis failed: {error}")
+
+            st.error(
+                f"Evidence analysis failed: {error}"
+            )
             st.stop()
 
     if not evidence_records:
-        st.warning("No evidence records were generated.")
+
+        st.warning(
+            "The Evidence Analysis Agent did not generate any records."
+        )
         st.stop()
 
-    # --------------------------------------
-    # STAGE 3: VERIFIED EVIDENCE FILTERING
-    # --------------------------------------
+    st.success(
+        f"Generated {len(evidence_records)} structured evidence records."
+    )
+
+    # --------------------------------------------------------
+    # STAGE 3: EVIDENCE CRITIC
+    # --------------------------------------------------------
+
+    st.divider()
+    st.subheader("Stage 3: Claim-Level Evidence Assessment")
+
+    with st.spinner(
+        "Evidence Critic Agent is evaluating extracted claims..."
+    ):
+
+        try:
+
+            evidence_records = critic_agent.evaluate(
+                evidence_records
+            )
+
+        except Exception as error:
+
+            st.error(
+                f"Evidence criticism failed: {error}"
+            )
+            st.stop()
+
+    # --------------------------------------------------------
+    # STAGE 4: EVIDENCE APPROVAL AND CLASSIFICATION
+    # --------------------------------------------------------
+
+    st.divider()
+    st.subheader("Stage 4: Evidence Approval")
 
     (
         primary_evidence,
         secondary_evidence,
+        mixed_evidence,
         synthesis_records
-    ) = prepare_verified_evidence(evidence_records)
+    ) = prepare_verified_evidence(
+        evidence_records
+    )
 
-    st.divider()
-    st.subheader("Evidence Verification Summary")
+    approved_claims = count_approved_claims(
+        synthesis_records
+    )
 
-    col1, col2, col3 = st.columns(3)
+    supported_claims = count_claim_status(
+        evidence_records,
+        "supported"
+    )
+
+    partially_supported_claims = count_claim_status(
+        evidence_records,
+        "partially_supported"
+    )
+
+    unsupported_claims = count_claim_status(
+        evidence_records,
+        "unsupported"
+    )
+
+    uncertain_claims = count_claim_status(
+        evidence_records,
+        "uncertain"
+    )
+
+    col1, col2, col3, col4 = st.columns(4)
 
     col1.metric(
         "Retrieved passages",
@@ -291,72 +472,112 @@ if st.button("Generate Research Synthesis", type="primary"):
     )
 
     col2.metric(
-        "Verified primary records",
+        "Approved primary records",
         len(primary_evidence)
     )
 
     col3.metric(
-        "Verified secondary records",
+        "Approved secondary records",
         len(secondary_evidence)
     )
+
+    col4.metric(
+        "Approved mixed records",
+        len(mixed_evidence)
+    )
+
+    st.write("**Claim assessment results**")
+
+    status_col1, status_col2, status_col3, status_col4 = (
+        st.columns(4)
+    )
+
+    status_col1.metric(
+        "Supported",
+        supported_claims
+    )
+
+    status_col2.metric(
+        "Partially supported",
+        partially_supported_claims
+    )
+
+    status_col3.metric(
+        "Unsupported",
+        unsupported_claims
+    )
+
+    status_col4.metric(
+        "Uncertain",
+        uncertain_claims
+    )
+
+    st.metric(
+        "Claims approved for synthesis",
+        approved_claims
+    )
+
+    # --------------------------------------------------------
+    # STAGE 5: RESEARCH SYNTHESIS
+    # --------------------------------------------------------
 
     if not synthesis_records:
 
         st.warning(
-            "No findings or limitations with verified supporting "
-            "quotations were available. A literature synthesis "
-            "cannot be generated from the current evidence."
+            "No claims passed quotation verification and "
+            "claim-level evidence assessment."
         )
 
         st.info(
-            "Inspect the evidence ledger and original passages "
-            "below to identify claims requiring manual verification."
+            "The application will not generate a substantive "
+            "synthesis from evidence that has not passed the "
+            "approval criteria. Inspect the evidence ledger "
+            "and original passages below."
         )
 
         answer = (
-            "A synthesis could not be generated because none of the "
-            "extracted findings or limitations had verified supporting "
-            "quotations in the retrieved passages."
+            "A synthesis could not be generated because no claims "
+            "passed quotation verification and claim-level "
+            "evidence assessment."
         )
 
     else:
 
-        # --------------------------------------
-        # STAGE 4: SYNTHESIS PROMPT
-        # --------------------------------------
-
-        prompt = build_synthesis_prompt(
-            research_question=question,
-            primary_evidence=primary_evidence,
-            secondary_evidence=secondary_evidence
-        )
-
-        # --------------------------------------
-        # STAGE 5: SCIENTIFIC SYNTHESIS
-        # --------------------------------------
+        st.divider()
+        st.subheader("Stage 5: Research Synthesis")
 
         with st.spinner(
-            "Generating evidence-grounded synthesis with Qwen..."
+            "Research Synthesis Agent is comparing approved evidence..."
         ):
 
             try:
-                answer = llm.generate(prompt)
+
+                answer = synthesis_agent.synthesize(
+                    research_question=question,
+                    primary_evidence=primary_evidence,
+                    secondary_evidence=secondary_evidence,
+                    mixed_evidence=mixed_evidence
+                )
 
             except Exception as error:
-                st.error(f"Synthesis generation failed: {error}")
+
+                st.error(
+                    f"Research synthesis failed: {error}"
+                )
                 st.stop()
 
-    # ======================================
+    # ========================================================
     # 6. DISPLAY RESEARCH SYNTHESIS
-    # ======================================
+    # ========================================================
 
     st.divider()
     st.subheader("Research Synthesis")
+
     st.markdown(answer)
 
-    # ======================================
-    # 7. DISPLAY EVIDENCE LEDGER
-    # ======================================
+    # ========================================================
+    # 7. STRUCTURED EVIDENCE LEDGER
+    # ========================================================
 
     st.divider()
     st.subheader("Structured Evidence Ledger")
@@ -368,159 +589,344 @@ if st.button("Generate Research Synthesis", type="primary"):
             "unclassified"
         )
 
+        evidence_id = record.get(
+            "evidence_id",
+            "Unknown evidence ID"
+        )
+
+        source = record.get(
+            "source",
+            "Unknown source"
+        )
+
+        page = record.get(
+            "page",
+            "Unknown page"
+        )
+
         with st.expander(
-            f"{record['evidence_id']} | "
-            f"{record['source']} | "
-            f"Page {record['page']} | "
+            f"{evidence_id} | {source} | Page {page} | "
             f"{citation_type.replace('_', ' ').title()}"
         ):
 
+            # ------------------------------------------------
+            # SOURCE PROVENANCE
+            # ------------------------------------------------
+
+            st.write("**Source provenance**")
+
+            st.write("Evidence ID:", evidence_id)
+            st.write("Source:", source)
+            st.write("PDF page:", page)
+
+            st.write(
+                "**Chunk ID:**"
+            )
+
+            st.code(
+                record.get("chunk_id", "Not available")
+            )
+
+            st.write(
+                "**Retrieval score:**",
+                record.get("retrieval_score", "Not available")
+            )
+
+            # ------------------------------------------------
+            # STUDY INFORMATION
+            # ------------------------------------------------
+
             st.write("**Study discussed**")
-            st.write(record.get("study_discussed", []))
+
+            st.write(
+                record.get("study_discussed", [])
+            )
+
+            # ------------------------------------------------
+            # METHODS
+            # ------------------------------------------------
 
             st.write("**Methods**")
-            st.write(record.get("methods", []))
+
+            st.write(
+                record.get("methods", [])
+            )
+
+            # ------------------------------------------------
+            # MODELS AND ARCHITECTURES
+            # ------------------------------------------------
 
             st.write("**Models and architectures**")
-            st.write(record.get("models_and_architectures", []))
+
+            st.write(
+                record.get("models_and_architectures", [])
+            )
+
+            # ------------------------------------------------
+            # PHYSIOLOGICAL SIGNALS
+            # ------------------------------------------------
 
             st.write("**Physiological signals**")
-            st.write(record.get("physiological_signals", []))
+
+            st.write(
+                record.get("physiological_signals", [])
+            )
+
+            # ------------------------------------------------
+            # BEHAVIOURAL SIGNALS
+            # ------------------------------------------------
 
             st.write("**Behavioural signals**")
-            st.write(record.get("behavioural_signals", []))
 
-            # ----------------------------------
+            st.write(
+                record.get("behavioural_signals", [])
+            )
+
+            # ------------------------------------------------
             # FINDINGS
-            # ----------------------------------
+            # ------------------------------------------------
 
-            st.write("**Findings and quotation verification**")
+            st.divider()
+            st.write(
+                "**Findings and claim-level verification**"
+            )
 
             if record.get("findings"):
 
-                for finding in record["findings"]:
+                for index, finding in enumerate(
+                    record["findings"],
+                    start=1
+                ):
 
-                    st.write("Claim:", finding.get("claim", ""))
+                    st.markdown(
+                        f"**Finding {index}**"
+                    )
 
                     st.write(
-                        "Supporting quotation:",
+                        "**Claim:**",
+                        finding.get("claim", "")
+                    )
+
+                    st.write(
+                        "**Supporting quotation:**",
                         finding.get("supporting_quote", "")
                     )
 
                     if finding.get("quotation_verified") is True:
+
                         st.success(
-                            "Supporting quotation matched to the passage."
+                            "Supporting quotation matched "
+                            "the retrieved passage."
                         )
+
                     else:
+
                         st.warning(
-                            "Supporting quotation was not matched. "
-                            "Excluded from synthesis."
+                            "Supporting quotation was not verified."
                         )
+
+                    st.write(
+                        "**Claim support status:**",
+                        finding.get(
+                            "claim_support_status",
+                            "not assessed"
+                        )
+                    )
+
+                    st.write(
+                        "**Critic rationale:**",
+                        finding.get(
+                            "critic_rationale",
+                            "Not available."
+                        )
+                    )
+
+                    st.write(
+                        "**Synthesis eligibility:**",
+                        finding.get(
+                            "synthesis_eligibility",
+                            "excluded"
+                        )
+                    )
+
+                    if finding.get("critic_review_required") is True:
+
+                        st.warning(
+                            "This claim requires further review."
+                        )
+
+                    st.divider()
 
             else:
+
                 st.info("No findings extracted.")
 
-            # ----------------------------------
+            # ------------------------------------------------
             # LIMITATIONS
-            # ----------------------------------
+            # ------------------------------------------------
 
             st.write(
-                "**Limitations and quotation verification**"
+                "**Limitations and claim-level verification**"
             )
 
             if record.get("limitations"):
 
-                for limitation in record["limitations"]:
+                for index, limitation in enumerate(
+                    record["limitations"],
+                    start=1
+                ):
+
+                    st.markdown(
+                        f"**Limitation {index}**"
+                    )
 
                     st.write(
-                        "Claim:",
+                        "**Claim:**",
                         limitation.get("claim", "")
                     )
 
                     st.write(
-                        "Supporting quotation:",
+                        "**Supporting quotation:**",
                         limitation.get("supporting_quote", "")
                     )
 
                     if limitation.get("quotation_verified") is True:
+
                         st.success(
-                            "Supporting quotation matched to the passage."
+                            "Supporting quotation matched "
+                            "the retrieved passage."
                         )
+
                     else:
+
                         st.warning(
-                            "Supporting quotation was not matched. "
-                            "Excluded from synthesis."
+                            "Supporting quotation was not verified."
                         )
+
+                    st.write(
+                        "**Claim support status:**",
+                        limitation.get(
+                            "claim_support_status",
+                            "not assessed"
+                        )
+                    )
+
+                    st.write(
+                        "**Critic rationale:**",
+                        limitation.get(
+                            "critic_rationale",
+                            "Not available."
+                        )
+                    )
+
+                    st.write(
+                        "**Synthesis eligibility:**",
+                        limitation.get(
+                            "synthesis_eligibility",
+                            "excluded"
+                        )
+                    )
+
+                    if limitation.get("critic_review_required") is True:
+
+                        st.warning(
+                            "This limitation requires further review."
+                        )
+
+                    st.divider()
 
             else:
+
                 st.info("No explicit limitations extracted.")
 
-            # ----------------------------------
+            # ------------------------------------------------
             # INSUFFICIENT INFORMATION
-            # ----------------------------------
+            # ------------------------------------------------
 
             st.write("**Insufficient information**")
+
             st.write(
-                record.get("insufficient_information", [])
+                record.get(
+                    "insufficient_information",
+                    []
+                )
             )
 
-            # ----------------------------------
-            # ORIGINAL PASSAGE
-            # ----------------------------------
+            # ------------------------------------------------
+            # ORIGINAL RETRIEVED PASSAGE
+            # ------------------------------------------------
+
+            st.divider()
 
             st.write("**Original retrieved passage**")
-            st.text(record.get("passage_text", ""))
 
-    # ======================================
+            st.text(
+                record.get("passage_text", "")
+            )
+
+    # ========================================================
     # 8. ORIGINAL RETRIEVED PASSAGES
-    # ======================================
+    # ========================================================
 
     st.divider()
     st.subheader("Retrieved Research Passages")
 
-    for number, item in enumerate(evidence, start=1):
+    for number, item in enumerate(
+        evidence,
+        start=1
+    ):
+
+        source = item.get(
+            "source",
+            "Unknown source"
+        )
+
+        page = item.get(
+            "page",
+            "Unknown page"
+        )
+
+        score = item.get(
+            "score",
+            0.0
+        )
+
+        chunk_id = item.get(
+            "chunk_id",
+            "Not available"
+        )
 
         with st.expander(
-            f"{number}. {item['source']} | "
-            f"Page {item['page']} | "
-            f"Retrieval score: {item['score']:.4f}"
+            f"{number}. {source} | Page {page} | "
+            f"Retrieval score: {score:.4f}"
         ):
 
-            st.write(item["text"])
+            st.write(
+                "**Chunk ID:**",
+                chunk_id
+            )
 
-    # ======================================
+            st.write(
+                item.get("text", "")
+            )
+
+    # ========================================================
     # 9. DOWNLOAD RESEARCH REPORT
-    # ======================================
+    # ========================================================
 
-    report = f"""# Scientific Research Synthesis
+    st.divider()
+    st.subheader("Export Research Report")
 
-## Research Question
-
-{question}
-
-## Research Synthesis
-
-{answer}
-
-## Evidence Verification Summary
-
-- Retrieved passages: {len(evidence)}
-- Verified primary records: {len(primary_evidence)}
-- Verified secondary records: {len(secondary_evidence)}
-- Total records used in synthesis: {len(synthesis_records)}
-
-## Verified Primary Evidence
-
-{json.dumps(primary_evidence, ensure_ascii=False, indent=2)}
-
-## Verified Secondary Evidence
-
-{json.dumps(secondary_evidence, ensure_ascii=False, indent=2)}
-
-## Complete Evidence Ledger
-
-{json.dumps(evidence_records, ensure_ascii=False, indent=2)}
-"""
+    report = build_evidence_report(
+        research_question=question,
+        answer=answer,
+        evidence=evidence,
+        evidence_records=evidence_records,
+        primary_evidence=primary_evidence,
+        secondary_evidence=secondary_evidence,
+        mixed_evidence=mixed_evidence,
+        synthesis_records=synthesis_records
+    )
 
     st.download_button(
         label="Download Research Report",
