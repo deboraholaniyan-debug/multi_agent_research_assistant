@@ -1,28 +1,97 @@
+
 import hashlib
 import re
 
 
+# Detect standalone reference headings.
 REFERENCE_HEADING = re.compile(
-    r"^\s*(references|bibliography|works cited|reference list)\s*$",
+    r"^\s*(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.)]?\s*)?"
+    r"(references|bibliography|works\s+cited|reference\s+list)"
+    r"\s*:?\s*$",
     re.IGNORECASE | re.MULTILINE
 )
 
 
+# Detect inline reference headings, such as:
+# "ACKNOWLEDGEMENT ... REFERENCE 1) Author..."
+INLINE_REFERENCE_HEADING = re.compile(
+    r"\b(?:references?|bibliography|works\s+cited|reference\s+list)"
+    r"\s*:?\s*(?=(?:\d+\s*[.)]|\[\s*\d+\s*\]))",
+    re.IGNORECASE
+)
+
+
+# Remove only explicit administrative declarations.
+# Dataset availability information is deliberately preserved.
+ADMINISTRATIVE_PATTERNS = [
+    re.compile(
+        r"\b(?:no funding was received"
+        r"|this research received no external funding"
+        r"|the authors received no funding"
+        r"|no external funding was received)"
+        r"(?:\s+for this manuscript)?\.?",
+        re.IGNORECASE
+    ),
+    re.compile(
+        r"\b(?:the authors declare no conflicts? of interest"
+        r"|the authors declare no competing interests"
+        r"|the authors have no competing interests"
+        r"|there are no conflicts? of interest"
+        r"|the authors report no conflicts? of interest)"
+        r"\.?",
+        re.IGNORECASE
+    ),
+]
+
+
 def remove_reference_section(text: str) -> tuple[str, bool]:
     """
-    Remove the bibliography from a page when a reference heading
-    is detected.
+    Remove reference-list content.
+
+    Supports:
+    - Standalone headings, such as REFERENCES.
+    - Numbered headings, such as VI. REFERENCES.
+    - Inline headings, such as ACKNOWLEDGEMENT ... REFERENCE 1).
 
     Returns:
-        cleaned_text: text before the reference heading
-        found_heading: whether a reference heading was detected
+        tuple[str, bool]:
+            Cleaned text and whether a reference heading was detected.
     """
-    match = REFERENCE_HEADING.search(text)
+    matches = []
 
-    if match:
-        return text[:match.start()].strip(), True
+    standalone_match = REFERENCE_HEADING.search(text)
 
-    return text.strip(), False
+    if standalone_match:
+        matches.append(standalone_match.start())
+
+    inline_match = INLINE_REFERENCE_HEADING.search(text)
+
+    if inline_match:
+        matches.append(inline_match.start())
+
+    if not matches:
+        return text.strip(), False
+
+    cutoff = min(matches)
+
+    return text[:cutoff].strip(), True
+
+
+def remove_administrative_statements(text: str) -> str:
+    """
+    Remove explicit funding and competing-interest declarations.
+
+    Preserve dataset descriptions, data availability statements,
+    methodology, findings and other substantive research content.
+    """
+    cleaned = text
+
+    for pattern in ADMINISTRATIVE_PATTERNS:
+        cleaned = pattern.sub("", cleaned)
+
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    return cleaned
 
 
 def split_into_units(text: str) -> list[str]:
@@ -48,14 +117,19 @@ def split_long_unit(text: str, chunk_size: int) -> list[str]:
     current = ""
 
     for sentence in sentences:
+
         if len(sentence) > chunk_size:
+
             if current:
                 pieces.append(current.strip())
                 current = ""
 
             start = 0
+
             while start < len(sentence):
-                pieces.append(sentence[start:start + chunk_size].strip())
+                pieces.append(
+                    sentence[start:start + chunk_size].strip()
+                )
                 start += chunk_size
 
         elif not current:
@@ -79,6 +153,15 @@ def chunk_pages(
     chunk_size: int = 900,
     overlap: int = 150
 ) -> list[dict]:
+    """
+    Convert extracted PDF pages into searchable chunks.
+
+    Each chunk retains its source filename, page number and
+    deterministic identifier.
+
+    Once a reference heading is detected, subsequent pages
+    from that source are excluded.
+    """
 
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
@@ -88,7 +171,6 @@ def chunk_pages(
 
     chunks = []
 
-    # Track papers whose reference sections have already started.
     references_started = set()
 
     for page in pages:
@@ -100,11 +182,13 @@ def chunk_pages(
         if not text:
             continue
 
-        # Once a bibliography begins, ignore subsequent pages
-        # belonging to that same PDF.
+        # Ignore pages following the beginning of the
+        # bibliography for the same source.
         if source in references_started:
             continue
 
+        # Remove references and detect whether a heading
+        # was found. The Boolean controls subsequent pages.
         text, reference_heading_found = remove_reference_section(text)
 
         if reference_heading_found:
@@ -113,17 +197,24 @@ def chunk_pages(
         if not text:
             continue
 
+        # Remove explicit administrative declarations.
+        text = remove_administrative_statements(text)
+
+        if not text:
+            continue
+
         units = []
 
         for paragraph in split_into_units(text):
+
             if len(paragraph) <= chunk_size:
                 units.append(paragraph)
+
             else:
                 units.extend(
                     split_long_unit(paragraph, chunk_size)
                 )
 
-        # Build chunks from paragraph/sentence units.
         current = []
 
         for unit in units:
@@ -135,6 +226,7 @@ def chunk_pages(
                 continue
 
             if current:
+
                 chunk_text = " ".join(current).strip()
 
                 raw_id = (
@@ -152,20 +244,24 @@ def chunk_pages(
                     "text": chunk_text
                 })
 
-            # Retain a small amount of preceding context.
             previous = " ".join(current).strip()
 
             if overlap > 0 and previous:
                 overlap_text = previous[-overlap:].strip()
                 current = [overlap_text, unit]
+
             else:
                 current = [unit]
 
-            # Handle a unit that exceeds the limit after overlap.
-            while len(" ".join(current)) > chunk_size and len(current) > 1:
+            # Ensure the new chunk does not exceed chunk_size.
+            while (
+                len(" ".join(current)) > chunk_size
+                and len(current) > 1
+            ):
                 current.pop(0)
 
         if current:
+
             chunk_text = " ".join(current).strip()
 
             raw_id = f"{source}:{page_number}:{chunk_text}"
